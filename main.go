@@ -7,7 +7,9 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"mime/multipart"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"strconv"
 	"strings"
@@ -102,6 +104,60 @@ func parseRanges(header string, size int64) ([]byteRange, error) {
 		return nil, fmt.Errorf("no ranges in %q", header)
 	}
 	return ranges, nil
+}
+
+// writeMultipartRanges writes a multipart/byteranges 206 response with one
+// part per range.  open is called once per range to read it from the object.
+// We stream each range straight through and only hold one reader open at a
+// time, since the objects we serve can be very large.
+func writeMultipartRanges(w http.ResponseWriter, ranges []byteRange, size int64, contentType string, open func(start, length int64) (io.ReadCloser, error)) {
+	// Open the first range before writing anything so that an error (like
+	// a missing object) can still go out as a proper error response.
+	first, err := open(ranges[0].start, ranges[0].end-ranges[0].start+1)
+	if err != nil {
+		handleError(w, err)
+		return
+	}
+
+	mw := multipart.NewWriter(w)
+	// We're leaving out Content-Length because computing it means adding up
+	// the boundary and part header bytes.  Go sends the response chunked
+	// instead.
+	w.Header().Set("Content-Type", "multipart/byteranges; boundary="+mw.Boundary())
+	w.WriteHeader(http.StatusPartialContent)
+
+	for i, br := range ranges {
+		objr := first
+		if i > 0 {
+			objr, err = open(br.start, br.end-br.start+1)
+			if err != nil {
+				// The 206 is already sent, so all we can do is stop.  The
+				// missing closing boundary tells the client the response is
+				// incomplete.
+				log.Printf("Could not open range %d-%d: %v", br.start, br.end, err)
+				return
+			}
+		}
+
+		header := textproto.MIMEHeader{}
+		if contentType != "" {
+			header.Set("Content-Type", contentType)
+		}
+		header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", br.start, br.end, size))
+		part, err := mw.CreatePart(header)
+		if err != nil {
+			objr.Close()
+			log.Printf("Could not write part header for range %d-%d: %v", br.start, br.end, err)
+			return
+		}
+		_, err = io.Copy(part, objr)
+		objr.Close()
+		if err != nil {
+			log.Printf("Could not write range %d-%d: %v", br.start, br.end, err)
+			return
+		}
+	}
+	mw.Close()
 }
 
 func header(r *http.Request, key string) (string, bool) {
@@ -244,34 +300,52 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 			rangeNotSatisfiable(w, attrs.Size)
 			return
 		}
-		// TODO: multiple ranges are still written back to back; replace
-		// with a multipart/byteranges response.
-		for _, br := range ranges {
-			start_byte, end_byte := br.start, br.end
-			log.Printf("Requesting range %v-%v", start_byte, end_byte)
-			length := end_byte - start_byte + 1  // range is inclusive w/r/t length
-			objr, err := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable).NewRangeReader(r.Context(), start_byte, length)
-			if err != nil {
-				handleError(w, err)
-				return
-			}
+		obj := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable)
+
+		if len(ranges) > 1 {
+			log.Printf("Requesting %d ranges", len(ranges))
 			setTimeHeader(w, "Last-Modified", attrs.Updated)
-			setStrHeader(w, "Content-Type", attrs.ContentType)
 			setStrHeader(w, "Content-Language", attrs.ContentLanguage)
 			setStrHeader(w, "Cache-Control", attrs.CacheControl)
-			setStrHeader(w, "Content-Encoding", objr.Attrs.ContentEncoding)
 			setStrHeader(w, "Content-Disposition", attrs.ContentDisposition)
 			setStrHeader(w, "Accept-Ranges", "bytes")
-			setStrHeader(w, "Server", "UploadServer")  // Google specific
-
-			log.Printf("Content length: %v", length)
-			setIntHeader(w, "Content-Length", length)
-			setStrHeader(w, "Content-Range", fmt.Sprintf("bytes %d-%d/%d", start_byte, end_byte, attrs.Size))
-			// Headers have to be set before WriteHeader, otherwise Go
-			// silently drops them.
-			w.WriteHeader(http.StatusPartialContent)
-			io.Copy(w, objr)
+			setStrHeader(w, "Server", "UploadServer")
+			// TODO: what should Content-Encoding be for a multipart body?
+			// We're leaving it off for now, so ranges of a gzip-encoded
+			// object come back as compressed bytes with no label.
+			writeMultipartRanges(w, ranges, attrs.Size, attrs.ContentType,
+				func(start, length int64) (io.ReadCloser, error) {
+					return obj.NewRangeReader(r.Context(), start, length)
+				})
+			return
 		}
+
+		// The spec forbids a multipart response for a single range, so
+		// this is a plain 206.
+		start_byte, end_byte := ranges[0].start, ranges[0].end
+		log.Printf("Requesting range %v-%v", start_byte, end_byte)
+		length := end_byte - start_byte + 1  // range is inclusive w/r/t length
+		objr, err := obj.NewRangeReader(r.Context(), start_byte, length)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		setTimeHeader(w, "Last-Modified", attrs.Updated)
+		setStrHeader(w, "Content-Type", attrs.ContentType)
+		setStrHeader(w, "Content-Language", attrs.ContentLanguage)
+		setStrHeader(w, "Cache-Control", attrs.CacheControl)
+		setStrHeader(w, "Content-Encoding", objr.Attrs.ContentEncoding)
+		setStrHeader(w, "Content-Disposition", attrs.ContentDisposition)
+		setStrHeader(w, "Accept-Ranges", "bytes")
+		setStrHeader(w, "Server", "UploadServer")  // Google specific
+
+		log.Printf("Content length: %v", length)
+		setIntHeader(w, "Content-Length", length)
+		setStrHeader(w, "Content-Range", fmt.Sprintf("bytes %d-%d/%d", start_byte, end_byte, attrs.Size))
+		// Headers have to be set before WriteHeader, otherwise Go
+		// silently drops them.
+		w.WriteHeader(http.StatusPartialContent)
+		io.Copy(w, objr)
 	} else {
 		objr, err := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable).NewReader(r.Context())
 		if err != nil {
