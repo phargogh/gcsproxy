@@ -374,17 +374,22 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 			handleError(w, err)
 			return
 		}
-		setTimeHeader(w, "Last-Modified", attrs.Updated)
-		setStrHeader(w, "Content-Type", attrs.ContentType)
-		setStrHeader(w, "Content-Language", attrs.ContentLanguage)
-		setStrHeader(w, "Cache-Control", attrs.CacheControl)
-		setStrHeader(w, "Content-Encoding", objr.Attrs.ContentEncoding)
-		setStrHeader(w, "Content-Disposition", attrs.ContentDisposition)
-		setIntHeader(w, "Content-Length", objr.Attrs.Size)
-		setStrHeader(w, "Accept-Ranges", "bytes")
-		setStrHeader(w, "Server", "UploadServer")
-		io.Copy(w, objr)
+		writeWholeObject(w, attrs, objr)
 	}
+}
+
+// writeWholeObject writes a 200 response with the whole object from objr.
+func writeWholeObject(w http.ResponseWriter, attrs *storage.ObjectAttrs, objr *storage.Reader) {
+	setTimeHeader(w, "Last-Modified", attrs.Updated)
+	setStrHeader(w, "Content-Type", attrs.ContentType)
+	setStrHeader(w, "Content-Language", attrs.ContentLanguage)
+	setStrHeader(w, "Cache-Control", attrs.CacheControl)
+	setStrHeader(w, "Content-Encoding", objr.Attrs.ContentEncoding)
+	setStrHeader(w, "Content-Disposition", attrs.ContentDisposition)
+	setIntHeader(w, "Content-Length", objr.Attrs.Size)
+	setStrHeader(w, "Accept-Ranges", "bytes")
+	setStrHeader(w, "Server", "UploadServer")
+	io.Copy(w, objr)
 }
 
 func healthCheck(w http.ResponseWriter, r *http.Request) {
