@@ -275,15 +275,15 @@ func fetchObjectAttrs(ctx context.Context, bucket, object string) (*storage.Obje
 func proxy(w http.ResponseWriter, r *http.Request) {
 	params := mux.Vars(r)
 
-  // handle case where an index.html exists and a "directory" was requested.
-  var object string
-  if strings.HasSuffix(params["object"], "/") {
-          object = params["object"] + "index.html"
-  } else {
-          object = params["object"]
-  }
+	// handle case where an index.html exists and a "directory" was requested.
+	var object string
+	if strings.HasSuffix(params["object"], "/") {
+		object = params["object"] + "index.html"
+	} else {
+		object = params["object"]
+	}
 
-  attrs, err := fetchObjectAttrs(r.Context(), params["bucket"], object)
+	attrs, err := fetchObjectAttrs(r.Context(), params["bucket"], object)
 	if err != nil {
 		handleError(w, err)
 		return
@@ -346,7 +346,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 		// this is a plain 206.
 		start_byte, end_byte := ranges[0].start, ranges[0].end
 		log.Printf("Requesting range %v-%v", start_byte, end_byte)
-		length := end_byte - start_byte + 1  // range is inclusive w/r/t length
+		length := end_byte - start_byte + 1 // range is inclusive w/r/t length
 		objr, err := obj.NewRangeReader(r.Context(), start_byte, length)
 		if err != nil {
 			handleError(w, err)
@@ -359,7 +359,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 		setStrHeader(w, "Content-Encoding", objr.Attrs.ContentEncoding)
 		setStrHeader(w, "Content-Disposition", attrs.ContentDisposition)
 		setStrHeader(w, "Accept-Ranges", "bytes")
-		setStrHeader(w, "Server", "UploadServer")  // Google specific
+		setStrHeader(w, "Server", "UploadServer") // Google specific
 
 		log.Printf("Content length: %v", length)
 		setIntHeader(w, "Content-Length", length)
