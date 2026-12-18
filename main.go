@@ -220,7 +220,6 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				handleError(w, err)
 				return
 			}
-			w.WriteHeader(http.StatusPartialContent)  // indicate 206 partial content
 			setTimeHeader(w, "Last-Modified", attrs.Updated)
 			setStrHeader(w, "Content-Type", attrs.ContentType)
 			setStrHeader(w, "Content-Language", attrs.ContentLanguage)
@@ -232,6 +231,9 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 
 			log.Printf("Content length: %v", length)
 			setIntHeader(w, "Content-Length", length)
+			// Headers have to be set before WriteHeader, otherwise Go
+			// silently drops them.
+			w.WriteHeader(http.StatusPartialContent)
 			io.Copy(w, objr)
 		}
 	} else {
