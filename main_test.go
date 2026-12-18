@@ -166,7 +166,7 @@ func TestWriteMultipartRanges(t *testing.T) {
 	rec := httptest.NewRecorder()
 	open := fakeOpener(object)
 	first, _ := open(ranges[0].start, ranges[0].end-ranges[0].start+1)
-	writeMultipartRanges(rec, ranges, int64(len(object)), "text/plain", first, open)
+	writeMultipartRanges(rec, ranges, int64(len(object)), "text/plain", "", first, open)
 
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("got status %d, want %d", rec.Code, http.StatusPartialContent)
@@ -198,6 +198,9 @@ func TestWriteMultipartRanges(t *testing.T) {
 		if got := part.Header.Get("Content-Type"); got != "text/plain" {
 			t.Errorf("part %d: got Content-Type %q, want text/plain", i, got)
 		}
+		if got := part.Header.Get("Content-Encoding"); got != "" {
+			t.Errorf("part %d: got Content-Encoding %q, want none", i, got)
+		}
 		if got := part.Header.Get("Content-Range"); got != w.contentRange {
 			t.Errorf("part %d: got Content-Range %q, want %q", i, got, w.contentRange)
 		}
@@ -215,6 +218,36 @@ func TestWriteMultipartRanges(t *testing.T) {
 	}
 }
 
+func TestWriteMultipartRangesContentEncoding(t *testing.T) {
+	// The stand-in bytes don't need to be real gzip; we're only checking
+	// where the label ends up.
+	object := "0123456789"
+	ranges := []byteRange{{0, 1}, {5, 6}}
+	open := fakeOpener(object)
+	first, _ := open(0, 2)
+	rec := httptest.NewRecorder()
+	writeMultipartRanges(rec, ranges, int64(len(object)), "text/plain", "gzip", first, open)
+
+	// On the response, clients would try to decode the whole multipart body.
+	if got := rec.Header().Get("Content-Encoding"); got != "" {
+		t.Errorf("got response Content-Encoding %q, want none", got)
+	}
+	_, params, err := mime.ParseMediaType(rec.Header().Get("Content-Type"))
+	if err != nil {
+		t.Fatalf("could not parse Content-Type: %v", err)
+	}
+	mr := multipart.NewReader(rec.Body, params["boundary"])
+	for i := range ranges {
+		part, err := mr.NextPart()
+		if err != nil {
+			t.Fatalf("part %d: %v", i, err)
+		}
+		if got := part.Header.Get("Content-Encoding"); got != "gzip" {
+			t.Errorf("part %d: got Content-Encoding %q, want gzip", i, got)
+		}
+	}
+}
+
 func TestWriteMultipartRangesLaterOpenError(t *testing.T) {
 	// If a later range can't be opened, the 206 is already out, so the
 	// response should be left without its closing boundary.
@@ -224,7 +257,7 @@ func TestWriteMultipartRangesLaterOpenError(t *testing.T) {
 		return nil, errors.New("simulated GCS failure")
 	}
 	rec := httptest.NewRecorder()
-	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, int64(len(object)), "text/plain", first, open)
+	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, int64(len(object)), "text/plain", "", first, open)
 
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("got status %d, want %d", rec.Code, http.StatusPartialContent)

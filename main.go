@@ -154,7 +154,7 @@ func gcsDecompressed(storedEncoding, servedEncoding string) bool {
 // each of the remaining ranges.  We stream each range straight through and
 // only hold one reader open at a time, since the objects we serve can be
 // very large.
-func writeMultipartRanges(w http.ResponseWriter, ranges []byteRange, size int64, contentType string, first io.ReadCloser, open func(start, length int64) (io.ReadCloser, error)) {
+func writeMultipartRanges(w http.ResponseWriter, ranges []byteRange, size int64, contentType, contentEncoding string, first io.ReadCloser, open func(start, length int64) (io.ReadCloser, error)) {
 	var err error
 	mw := multipart.NewWriter(w)
 	// We're leaving out Content-Length because computing it means adding up
@@ -179,6 +179,14 @@ func writeMultipartRanges(w http.ResponseWriter, ranges []byteRange, size int64,
 		header := textproto.MIMEHeader{}
 		if contentType != "" {
 			header.Set("Content-Type", contentType)
+		}
+		// Content-Encoding goes on each part rather than on the response.
+		// On the response, clients would take it to mean the whole
+		// multipart body is encoded and try to decode it.  The ranges are
+		// of the encoded bytes, so a client can't decode a part on its own
+		// either, but at least it knows what it got.
+		if contentEncoding != "" {
+			header.Set("Content-Encoding", contentEncoding)
 		}
 		header.Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", br.start, br.end, size))
 		part, err := mw.CreatePart(header)
@@ -368,10 +376,9 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 			setStrHeader(w, "Content-Disposition", attrs.ContentDisposition)
 			setStrHeader(w, "Accept-Ranges", "bytes")
 			setStrHeader(w, "Server", "UploadServer")
-			// TODO: what should Content-Encoding be for a multipart body?
-			// We're leaving it off for now, so ranges of a gzip-encoded
-			// object come back as compressed bytes with no label.
-			writeMultipartRanges(w, ranges, attrs.Size, attrs.ContentType, objr,
+			// GCS didn't decompress the object (we checked above), so every
+			// range is in the encoding GCS served the first one in.
+			writeMultipartRanges(w, ranges, attrs.Size, attrs.ContentType, objr.Attrs.ContentEncoding, objr,
 				func(start, length int64) (io.ReadCloser, error) {
 					return obj.NewRangeReader(r.Context(), start, length)
 				})
