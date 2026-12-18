@@ -50,6 +50,12 @@ type byteRange struct {
 	start, end int64
 }
 
+// maxRanges is the most ranges we'll serve in a single request.  The spec
+// lets a server reject a request with many ranges, and this keeps a single
+// request from fanning out into a huge number of GCS reads.  Clients we know
+// of send one range at a time, so this should be plenty.
+const maxRanges = 32
+
 // parseRanges parses a Range header value like "bytes=0-50, 100-150, -42"
 // into byte ranges clamped to an object of the given size.  We parse and
 // validate every range up front so that a bad range is caught before we've
@@ -99,9 +105,25 @@ func parseRanges(header string, size int64) ([]byteRange, error) {
 			return nil, fmt.Errorf("unsatisfiable range %q for size %d", item, size)
 		}
 		ranges = append(ranges, br)
+		if len(ranges) > maxRanges {
+			return nil, fmt.Errorf("more than %d ranges requested", maxRanges)
+		}
 	}
 	if len(ranges) == 0 {
 		return nil, fmt.Errorf("no ranges in %q", header)
+	}
+
+	// Overlapping ranges like "bytes=0-,0-,0-" would have us send the whole
+	// object several times over from one request.  Capping the total at the
+	// object size means a multi-range response is never much bigger than
+	// the object itself.  We're deliberately not merging overlapping ranges
+	// because legitimate clients don't send them.
+	var total int64
+	for _, br := range ranges {
+		total += br.end - br.start + 1
+	}
+	if total > size {
+		return nil, fmt.Errorf("ranges total %d bytes, more than the object size %d", total, size)
 	}
 	return ranges, nil
 }
