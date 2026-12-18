@@ -11,8 +11,6 @@ import (
 	"slices"
 	"strings"
 	"testing"
-
-	"cloud.google.com/go/storage"
 )
 
 func TestParseRanges(t *testing.T) {
@@ -129,6 +127,30 @@ func TestParseRangesLimits(t *testing.T) {
 	}
 }
 
+func TestGCSDecompressed(t *testing.T) {
+	cases := []struct {
+		stored, served string
+		want           bool
+	}{
+		// Stored as gzip but served without it: GCS decompressed it, which
+		// happens when the client doesn't accept gzip, and also for
+		// "doubly compressed" objects even when it does.
+		{"gzip", "", true},
+		// Served as stored, so GCS honored the range.
+		{"gzip", "gzip", false},
+		{"", "", false},
+		// GCS only decompresses gzip.
+		{"br", "br", false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.stored+"->"+tc.served, func(t *testing.T) {
+			if got := gcsDecompressed(tc.stored, tc.served); got != tc.want {
+				t.Errorf("got %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // fakeOpener returns an open func for writeMultipartRanges that reads from an
 // in-memory object, standing in for GCS range reads.
 func fakeOpener(object string) func(start, length int64) (io.ReadCloser, error) {
@@ -142,7 +164,9 @@ func TestWriteMultipartRanges(t *testing.T) {
 	ranges := []byteRange{{0, 3}, {10, 15}, {35, 35}}
 
 	rec := httptest.NewRecorder()
-	writeMultipartRanges(rec, ranges, int64(len(object)), "text/plain", fakeOpener(object))
+	open := fakeOpener(object)
+	first, _ := open(ranges[0].start, ranges[0].end-ranges[0].start+1)
+	writeMultipartRanges(rec, ranges, int64(len(object)), "text/plain", first, open)
 
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("got status %d, want %d", rec.Code, http.StatusPartialContent)
@@ -191,33 +215,16 @@ func TestWriteMultipartRanges(t *testing.T) {
 	}
 }
 
-func TestWriteMultipartRangesOpenError(t *testing.T) {
-	// If the first range can't be opened, nothing has been written yet, so
-	// we should get a normal error response rather than a 206.
-	rec := httptest.NewRecorder()
-	open := func(start, length int64) (io.ReadCloser, error) {
-		return nil, storage.ErrObjectNotExist
-	}
-	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, 10, "text/plain", open)
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("got status %d, want %d", rec.Code, http.StatusForbidden)
-	}
-}
-
 func TestWriteMultipartRangesLaterOpenError(t *testing.T) {
 	// If a later range can't be opened, the 206 is already out, so the
 	// response should be left without its closing boundary.
 	object := "0123456789"
-	calls := 0
+	first, _ := fakeOpener(object)(0, 2)
 	open := func(start, length int64) (io.ReadCloser, error) {
-		calls++
-		if calls > 1 {
-			return nil, errors.New("simulated GCS failure")
-		}
-		return fakeOpener(object)(start, length)
+		return nil, errors.New("simulated GCS failure")
 	}
 	rec := httptest.NewRecorder()
-	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, int64(len(object)), "text/plain", open)
+	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, int64(len(object)), "text/plain", first, open)
 
 	if rec.Code != http.StatusPartialContent {
 		t.Fatalf("got status %d, want %d", rec.Code, http.StatusPartialContent)

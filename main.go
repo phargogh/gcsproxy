@@ -128,19 +128,34 @@ func parseRanges(header string, size int64) ([]byteRange, error) {
 	return ranges, nil
 }
 
-// writeMultipartRanges writes a multipart/byteranges 206 response with one
-// part per range.  open is called once per range to read it from the object.
-// We stream each range straight through and only hold one reader open at a
-// time, since the objects we serve can be very large.
-func writeMultipartRanges(w http.ResponseWriter, ranges []byteRange, size int64, contentType string, open func(start, length int64) (io.ReadCloser, error)) {
-	// Open the first range before writing anything so that an error (like
-	// a missing object) can still go out as a proper error response.
-	first, err := open(ranges[0].start, ranges[0].end-ranges[0].start+1)
-	if err != nil {
-		handleError(w, err)
-		return
-	}
+// gcsDecompressed reports whether GCS decompressed an object as it sent it
+// (what GCS calls decompressive transcoding), given the encoding the object
+// is stored with and the encoding of the response.  When this happens, GCS
+// ignores any requested range and sends the whole decompressed object.  See
+// https://cloud.google.com/storage/docs/transcoding.
+//
+// We check the response rather than predicting this from the request because
+// GCS also decompresses "doubly compressed" objects (like a gzip-encoded
+// image) even when the client accepts gzip, and the docs don't say which
+// content types count.
+//
+// NOTE: this relies on storage.Reader's Attrs.ContentEncoding coming from the
+// response headers, which is true for the XML and JSON reads we use.  The
+// gRPC client fills it from the object's metadata instead, so this check
+// would quietly stop working if we ever switched to gRPC.
+func gcsDecompressed(storedEncoding, servedEncoding string) bool {
+	return storedEncoding == "gzip" && servedEncoding != "gzip"
+}
 
+// writeMultipartRanges writes a multipart/byteranges 206 response with one
+// part per range.  first is an already-open reader for ranges[0]; the caller
+// opens it so that an error (like a missing object) can still go out as a
+// proper error response before we've written anything.  open is called for
+// each of the remaining ranges.  We stream each range straight through and
+// only hold one reader open at a time, since the objects we serve can be
+// very large.
+func writeMultipartRanges(w http.ResponseWriter, ranges []byteRange, size int64, contentType string, first io.ReadCloser, open func(start, length int64) (io.ReadCloser, error)) {
+	var err error
 	mw := multipart.NewWriter(w)
 	// We're leaving out Content-Length because computing it means adding up
 	// the boundary and part header bytes.  Go sends the response chunked
@@ -324,6 +339,27 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 		}
 		obj := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable)
 
+		// Open the first range before writing anything, so that an error can
+		// still go out as a proper error response and so we can check
+		// whether GCS honored the range at all.
+		start_byte, end_byte := ranges[0].start, ranges[0].end
+		log.Printf("Requesting range %v-%v", start_byte, end_byte)
+		length := end_byte - start_byte + 1 // range is inclusive w/r/t length
+		objr, err := obj.NewRangeReader(r.Context(), start_byte, length)
+		if err != nil {
+			handleError(w, err)
+			return
+		}
+		if gcsDecompressed(attrs.ContentEncoding, objr.Attrs.ContentEncoding) {
+			// GCS ignored the range, so objr has the whole decompressed
+			// object.  We can't pick ranges out of it without knowing the
+			// decompressed size, and the spec lets a server ignore Range, so
+			// we send all of it with a 200 like GCS itself does.
+			log.Printf("GCS decompressed %s and ignored the range; sending whole object", attrs.Name)
+			writeWholeObject(w, attrs, objr)
+			return
+		}
+
 		if len(ranges) > 1 {
 			log.Printf("Requesting %d ranges", len(ranges))
 			setTimeHeader(w, "Last-Modified", attrs.Updated)
@@ -335,7 +371,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 			// TODO: what should Content-Encoding be for a multipart body?
 			// We're leaving it off for now, so ranges of a gzip-encoded
 			// object come back as compressed bytes with no label.
-			writeMultipartRanges(w, ranges, attrs.Size, attrs.ContentType,
+			writeMultipartRanges(w, ranges, attrs.Size, attrs.ContentType, objr,
 				func(start, length int64) (io.ReadCloser, error) {
 					return obj.NewRangeReader(r.Context(), start, length)
 				})
@@ -344,14 +380,6 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 
 		// The spec forbids a multipart response for a single range, so
 		// this is a plain 206.
-		start_byte, end_byte := ranges[0].start, ranges[0].end
-		log.Printf("Requesting range %v-%v", start_byte, end_byte)
-		length := end_byte - start_byte + 1 // range is inclusive w/r/t length
-		objr, err := obj.NewRangeReader(r.Context(), start_byte, length)
-		if err != nil {
-			handleError(w, err)
-			return
-		}
 		setTimeHeader(w, "Last-Modified", attrs.Updated)
 		setStrHeader(w, "Content-Type", attrs.ContentType)
 		setStrHeader(w, "Content-Language", attrs.ContentLanguage)
