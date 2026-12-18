@@ -43,6 +43,67 @@ func rangeNotSatisfiable(w http.ResponseWriter, size int64) {
 	http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
 }
 
+// byteRange is an inclusive range of bytes within an object.
+type byteRange struct {
+	start, end int64
+}
+
+// parseRanges parses a Range header value like "bytes=0-50, 100-150, -42"
+// into byte ranges clamped to an object of the given size.  We parse and
+// validate every range up front so that a bad range is caught before we've
+// started writing a 206 response.
+func parseRanges(header string, size int64) ([]byteRange, error) {
+	var ranges []byteRange
+	for _, item := range strings.Split(strings.TrimPrefix(header, "bytes="), ",") {
+		item = strings.TrimSpace(item)
+		// The spec allows empty list elements and says to ignore them.
+		if item == "" {
+			continue
+		}
+		first, last, found := strings.Cut(item, "-")
+		if !found {
+			return nil, fmt.Errorf("missing '-' in range %q", item)
+		}
+
+		var br byteRange
+		switch {
+		case first == "" && last == "":
+			return nil, fmt.Errorf("empty range %q", item)
+		case first == "":
+			// A suffix range (bytes=-N) means the last N bytes of the
+			// object, not bytes 0-N.  Parquet readers fetch footers this
+			// way.
+			n, err := strconv.ParseInt(last, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bad suffix length in range %q: %w", item, err)
+			}
+			br = byteRange{max(size-n, 0), size - 1}
+		default:
+			start, err := strconv.ParseInt(first, 10, 64)
+			if err != nil {
+				return nil, fmt.Errorf("bad first byte in range %q: %w", item, err)
+			}
+			end := size - 1 // open-ended (bytes=N-) means through the end
+			if last != "" {
+				end, err = strconv.ParseInt(last, 10, 64)
+				if err != nil {
+					return nil, fmt.Errorf("bad last byte in range %q: %w", item, err)
+				}
+			}
+			br = byteRange{start, min(end, size-1)}
+		}
+
+		if br.start >= size || br.start > br.end {
+			return nil, fmt.Errorf("unsatisfiable range %q for size %d", item, size)
+		}
+		ranges = append(ranges, br)
+	}
+	if len(ranges) == 0 {
+		return nil, fmt.Errorf("no ranges in %q", header)
+	}
+	return ranges, nil
+}
+
 func header(r *http.Request, key string) (string, bool) {
 	if r.Header == nil {
 		return "", false
@@ -174,65 +235,19 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 	}
 
 	gzipAcceptable := strings.Contains(r.Header.Get("Accept-Encoding"), "gzip")
-	if strings.Contains(r.Header.Get("Range"), "bytes") {
-		log.Printf("Range header detected: %s", r.Header.Get("Range"))
-		// process the range options
-		// Example range header value: bytes=0-50, 100-150, 9500-
-		// TODO: "last N bytes": bytes=-42
-		range_string := strings.TrimPrefix(r.Header.Get("Range"), "bytes=")
-		for _, item := range strings.Split(range_string, ",") {
-			start_byte := int64(0)
-			end_byte := int64(attrs.Size) - 1  // ranges are inclusive
-
-			has_start_byte := !strings.HasPrefix(item, "-")
-			has_end_byte := !strings.HasSuffix(item, "-")
-
-			byte_range := strings.Split(item, "-")
-			if has_start_byte && has_end_byte {
-				first_byte, first_err := strconv.ParseInt(byte_range[0], 10, 64)
-				if first_err != nil {
-					log.Printf("Could not convert first byte to int %s", byte_range[0])
-					rangeNotSatisfiable(w, attrs.Size)
-					return
-				}
-				second_byte, second_err := strconv.ParseInt(byte_range[1], 10, 64)
-				if second_err != nil {
-					log.Printf("Could not convert second byte to int %s", byte_range[0])
-					rangeNotSatisfiable(w, attrs.Size)
-					return
-				}
-				start_byte = first_byte
-				end_byte = second_byte
-			} else if has_start_byte { // implied: !has_end_byte
-				known_byte, err := strconv.ParseInt(byte_range[0], 10, 64)
-				if err != nil {
-					log.Printf("Coult not convert byte to int %s", byte_range[0])
-					rangeNotSatisfiable(w, attrs.Size)
-					return
-				}
-				start_byte = known_byte
-			} else if has_end_byte {
-				// A suffix range (bytes=-N) means the last N bytes of the
-				// object, not bytes 0-N.  Parquet readers fetch footers this
-				// way.  The number is in byte_range[1] because the item
-				// starts with "-".
-				suffix_length, err := strconv.ParseInt(byte_range[1], 10, 64)
-				if err != nil {
-					log.Printf("Could not convert suffix length to int %s", byte_range[1])
-					rangeNotSatisfiable(w, attrs.Size)
-					return
-				}
-				start_byte = max(int64(attrs.Size)-suffix_length, 0)
-				end_byte = int64(attrs.Size) - 1
-			} else {
-				log.Printf("This should be impossible")
-			}
-
-			end_byte = min(end_byte, int64(attrs.Size)-1)
-			if start_byte >= int64(attrs.Size) || start_byte > end_byte {
-				rangeNotSatisfiable(w, attrs.Size)
-				return
-			}
+	range_header := r.Header.Get("Range")
+	if strings.HasPrefix(range_header, "bytes=") {
+		log.Printf("Range header detected: %s", range_header)
+		ranges, err := parseRanges(range_header, attrs.Size)
+		if err != nil {
+			log.Printf("Rejecting range: %v", err)
+			rangeNotSatisfiable(w, attrs.Size)
+			return
+		}
+		// TODO: multiple ranges are still written back to back; replace
+		// with a multipart/byteranges response.
+		for _, br := range ranges {
+			start_byte, end_byte := br.start, br.end
 			log.Printf("Requesting range %v-%v", start_byte, end_byte)
 			length := end_byte - start_byte + 1  // range is inclusive w/r/t length
 			objr, err := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable).NewRangeReader(r.Context(), start_byte, length)
