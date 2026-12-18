@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net/http"
@@ -231,6 +232,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 
 			log.Printf("Content length: %v", length)
 			setIntHeader(w, "Content-Length", length)
+			setStrHeader(w, "Content-Range", fmt.Sprintf("bytes %d-%d/%d", start_byte, end_byte, attrs.Size))
 			// Headers have to be set before WriteHeader, otherwise Go
 			// silently drops them.
 			w.WriteHeader(http.StatusPartialContent)
