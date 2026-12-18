@@ -36,6 +36,13 @@ func handleError(w http.ResponseWriter, err error) {
 	}
 }
 
+// rangeNotSatisfiable sends a 416 with Content-Range set the way the
+// spec asks for, so the client can still learn the object's size.
+func rangeNotSatisfiable(w http.ResponseWriter, size int64) {
+	w.Header().Set("Content-Range", fmt.Sprintf("bytes */%d", size))
+	http.Error(w, "range not satisfiable", http.StatusRequestedRangeNotSatisfiable)
+}
+
 func header(r *http.Request, key string) (string, bool) {
 	if r.Header == nil {
 		return "", false
@@ -185,10 +192,14 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				first_byte, first_err := strconv.ParseInt(byte_range[0], 10, 64)
 				if first_err != nil {
 					log.Printf("Could not convert first byte to int %s", byte_range[0])
+					rangeNotSatisfiable(w, attrs.Size)
+					return
 				}
 				second_byte, second_err := strconv.ParseInt(byte_range[1], 10, 64)
 				if second_err != nil {
 					log.Printf("Could not convert second byte to int %s", byte_range[0])
+					rangeNotSatisfiable(w, attrs.Size)
+					return
 				}
 				start_byte = first_byte
 				end_byte = second_byte
@@ -196,6 +207,8 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				known_byte, err := strconv.ParseInt(byte_range[0], 10, 64)
 				if err != nil {
 					log.Printf("Coult not convert byte to int %s", byte_range[0])
+					rangeNotSatisfiable(w, attrs.Size)
+					return
 				}
 				start_byte = known_byte
 			} else if has_end_byte {
@@ -206,6 +219,8 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				suffix_length, err := strconv.ParseInt(byte_range[1], 10, 64)
 				if err != nil {
 					log.Printf("Could not convert suffix length to int %s", byte_range[1])
+					rangeNotSatisfiable(w, attrs.Size)
+					return
 				}
 				start_byte = max(int64(attrs.Size)-suffix_length, 0)
 				end_byte = int64(attrs.Size) - 1
@@ -214,6 +229,10 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 			}
 
 			end_byte = min(end_byte, int64(attrs.Size)-1)
+			if start_byte >= int64(attrs.Size) || start_byte > end_byte {
+				rangeNotSatisfiable(w, attrs.Size)
+				return
+			}
 			log.Printf("Requesting range %v-%v", start_byte, end_byte)
 			length := end_byte - start_byte + 1  // range is inclusive w/r/t length
 			objr, err := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable).NewRangeReader(r.Context(), start_byte, length)
