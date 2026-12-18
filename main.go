@@ -175,7 +175,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 		range_string := strings.TrimPrefix(r.Header.Get("Range"), "bytes=")
 		for _, item := range strings.Split(range_string, ",") {
 			start_byte := int64(0)
-			end_byte := int64(attrs.Size)
+			end_byte := int64(attrs.Size) - 1  // ranges are inclusive
 
 			has_start_byte := !strings.HasPrefix(item, "-")
 			has_end_byte := !strings.HasSuffix(item, "-")
@@ -213,7 +213,7 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				log.Printf("This should be impossible")
 			}
 
-			end_byte = min(end_byte, int64(attrs.Size))
+			end_byte = min(end_byte, int64(attrs.Size)-1)
 			log.Printf("Requesting range %v-%v", start_byte, end_byte)
 			length := end_byte - start_byte + 1  // range is inclusive w/r/t length
 			objr, err := client.Bucket(attrs.Bucket).Object(attrs.Name).ReadCompressed(gzipAcceptable).NewRangeReader(r.Context(), start_byte, length)
