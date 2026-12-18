@@ -1,0 +1,26 @@
+name: Test
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          # Reading the version from go.mod so we don't have to keep this in
+          # sync by hand.
+          go-version-file: go.mod
+      - name: Check formatting
+        # gofmt -l lists unformatted files but always exits 0, so we fail
+        # the step ourselves if it printed anything.
+        run: test -z "$(gofmt -l .)" || (gofmt -l . && exit 1)
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: make test
