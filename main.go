@@ -191,18 +191,25 @@ func proxy(w http.ResponseWriter, r *http.Request) {
 				}
 				start_byte = first_byte
 				end_byte = second_byte
-			} else {
+			} else if has_start_byte { // implied: !has_end_byte
 				known_byte, err := strconv.ParseInt(byte_range[0], 10, 64)
 				if err != nil {
 					log.Printf("Coult not convert byte to int %s", byte_range[0])
 				}
-				if has_start_byte { // implied: !has_end_byte
-					start_byte = known_byte
-				} else if has_end_byte {
-					end_byte = known_byte
-				} else {
-					log.Printf("This should be impossible")
+				start_byte = known_byte
+			} else if has_end_byte {
+				// A suffix range (bytes=-N) means the last N bytes of the
+				// object, not bytes 0-N.  Parquet readers fetch footers this
+				// way.  The number is in byte_range[1] because the item
+				// starts with "-".
+				suffix_length, err := strconv.ParseInt(byte_range[1], 10, 64)
+				if err != nil {
+					log.Printf("Could not convert suffix length to int %s", byte_range[1])
 				}
+				start_byte = max(int64(attrs.Size)-suffix_length, 0)
+				end_byte = int64(attrs.Size) - 1
+			} else {
+				log.Printf("This should be impossible")
 			}
 
 			end_byte = min(end_byte, int64(attrs.Size))
