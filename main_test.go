@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"mime"
 	"mime/multipart"
@@ -87,6 +88,44 @@ func TestParseRangesEmptyObject(t *testing.T) {
 				t.Errorf("expected error, got %v", got)
 			}
 		})
+	}
+}
+
+func TestParseRangesLimits(t *testing.T) {
+	const size = 1000
+
+	// manyRanges builds a header with n non-overlapping 10-byte ranges.
+	manyRanges := func(n int) string {
+		items := make([]string, n)
+		for i := range items {
+			items[i] = fmt.Sprintf("%d-%d", i*10, i*10+9)
+		}
+		return "bytes=" + strings.Join(items, ",")
+	}
+
+	if got, err := parseRanges(manyRanges(maxRanges), size); err != nil || len(got) != maxRanges {
+		t.Errorf("expected %d ranges to be allowed, got %d ranges and error %v", maxRanges, len(got), err)
+	}
+	if _, err := parseRanges(manyRanges(maxRanges+1), size); err == nil {
+		t.Errorf("expected more than %d ranges to be rejected", maxRanges)
+	}
+
+	// Overlapping ranges are fine as long as their total stays within the
+	// object size.
+	if _, err := parseRanges("bytes=0-9,5-14", size); err != nil {
+		t.Errorf("expected small overlapping ranges to be allowed, got %v", err)
+	}
+	if _, err := parseRanges("bytes=0-499,500-999", size); err != nil {
+		t.Errorf("expected ranges totaling the object size to be allowed, got %v", err)
+	}
+	for _, header := range []string{
+		"bytes=0-,0-",         // whole object twice
+		"bytes=0-500,500-999", // one byte over
+		"bytes=-600,-600",
+	} {
+		if got, err := parseRanges(header, size); err == nil {
+			t.Errorf("%s: expected ranges totaling more than the object size to be rejected, got %v", header, got)
+		}
 	}
 }
 
