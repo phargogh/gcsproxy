@@ -1,8 +1,17 @@
 package main
 
 import (
+	"errors"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
+
+	"cloud.google.com/go/storage"
 )
 
 func TestParseRanges(t *testing.T) {
@@ -78,5 +87,104 @@ func TestParseRangesEmptyObject(t *testing.T) {
 				t.Errorf("expected error, got %v", got)
 			}
 		})
+	}
+}
+
+// fakeOpener returns an open func for writeMultipartRanges that reads from an
+// in-memory object, standing in for GCS range reads.
+func fakeOpener(object string) func(start, length int64) (io.ReadCloser, error) {
+	return func(start, length int64) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader(object[start : start+length])), nil
+	}
+}
+
+func TestWriteMultipartRanges(t *testing.T) {
+	object := "0123456789abcdefghijklmnopqrstuvwxyz"
+	ranges := []byteRange{{0, 3}, {10, 15}, {35, 35}}
+
+	rec := httptest.NewRecorder()
+	writeMultipartRanges(rec, ranges, int64(len(object)), "text/plain", fakeOpener(object))
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("got status %d, want %d", rec.Code, http.StatusPartialContent)
+	}
+	mediaType, params, err := mime.ParseMediaType(rec.Header().Get("Content-Type"))
+	if err != nil {
+		t.Fatalf("could not parse Content-Type: %v", err)
+	}
+	if mediaType != "multipart/byteranges" {
+		t.Fatalf("got media type %q, want multipart/byteranges", mediaType)
+	}
+
+	// Read the body back with a real multipart reader, so we know clients
+	// will be able to parse it.
+	want := []struct {
+		contentRange string
+		body         string
+	}{
+		{"bytes 0-3/36", "0123"},
+		{"bytes 10-15/36", "abcdef"},
+		{"bytes 35-35/36", "z"},
+	}
+	mr := multipart.NewReader(rec.Body, params["boundary"])
+	for i, w := range want {
+		part, err := mr.NextPart()
+		if err != nil {
+			t.Fatalf("part %d: %v", i, err)
+		}
+		if got := part.Header.Get("Content-Type"); got != "text/plain" {
+			t.Errorf("part %d: got Content-Type %q, want text/plain", i, got)
+		}
+		if got := part.Header.Get("Content-Range"); got != w.contentRange {
+			t.Errorf("part %d: got Content-Range %q, want %q", i, got, w.contentRange)
+		}
+		body, err := io.ReadAll(part)
+		if err != nil {
+			t.Fatalf("part %d: %v", i, err)
+		}
+		if string(body) != w.body {
+			t.Errorf("part %d: got body %q, want %q", i, body, w.body)
+		}
+	}
+	// The closing boundary should be there, so there are no more parts.
+	if _, err := mr.NextPart(); err != io.EOF {
+		t.Errorf("expected io.EOF after the last part, got %v", err)
+	}
+}
+
+func TestWriteMultipartRangesOpenError(t *testing.T) {
+	// If the first range can't be opened, nothing has been written yet, so
+	// we should get a normal error response rather than a 206.
+	rec := httptest.NewRecorder()
+	open := func(start, length int64) (io.ReadCloser, error) {
+		return nil, storage.ErrObjectNotExist
+	}
+	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, 10, "text/plain", open)
+	if rec.Code != http.StatusForbidden {
+		t.Errorf("got status %d, want %d", rec.Code, http.StatusForbidden)
+	}
+}
+
+func TestWriteMultipartRangesLaterOpenError(t *testing.T) {
+	// If a later range can't be opened, the 206 is already out, so the
+	// response should be left without its closing boundary.
+	object := "0123456789"
+	calls := 0
+	open := func(start, length int64) (io.ReadCloser, error) {
+		calls++
+		if calls > 1 {
+			return nil, errors.New("simulated GCS failure")
+		}
+		return fakeOpener(object)(start, length)
+	}
+	rec := httptest.NewRecorder()
+	writeMultipartRanges(rec, []byteRange{{0, 1}, {2, 3}}, int64(len(object)), "text/plain", open)
+
+	if rec.Code != http.StatusPartialContent {
+		t.Fatalf("got status %d, want %d", rec.Code, http.StatusPartialContent)
+	}
+	_, params, _ := mime.ParseMediaType(rec.Header().Get("Content-Type"))
+	if strings.Contains(rec.Body.String(), "--"+params["boundary"]+"--") {
+		t.Errorf("response has a closing boundary even though a range failed")
 	}
 }
